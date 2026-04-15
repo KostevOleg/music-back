@@ -1,14 +1,44 @@
-import { randomBytes, scrypt as scryptCallback } from 'node:crypto';
+import { randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
-import { ConflictException, Injectable } from '@nestjs/common';
+import { ConflictException, Injectable, UnauthorizedException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateUserDto } from './dto/register.dto';
+import { LoginDto } from './dto/login.dto';
+import { JwtService } from '@nestjs/jwt';
+import { ConfigService } from '@nestjs/config';
+import type { StringValue } from 'ms';
 
 const scrypt = promisify(scryptCallback);
 
 @Injectable()
 export class AuthService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly jwt: JwtService,
+    private readonly config: ConfigService,
+  ) {}
+
+  private async hashValue(value: string): Promise<string> {
+    const salt = randomBytes(16).toString('hex');
+    const derivedKey = (await scrypt(value, salt, 64)) as Buffer;
+
+    return `${salt}:${derivedKey.toString('hex')}`;
+  }
+  
+  private async verifyValue(value: string, hash: string): Promise<boolean> {
+    const [salt, storedHash] = hash.split(':');
+
+    if (!salt   || !storedHash) {
+      return false;
+    }
+
+    const derivedKey = (await scrypt(value, salt, 64)) as Buffer;
+
+    return timingSafeEqual(
+      Buffer.from(derivedKey.toString('hex'), 'hex'),
+      Buffer.from(storedHash, 'hex'),
+    );
+  }
 
   async register(dto: CreateUserDto) {
     const existingUser = await this.prisma.user.findUnique({
@@ -21,9 +51,7 @@ export class AuthService {
       throw new ConflictException('User with this email already exists');
     }
 
-    const salt = randomBytes(16).toString('hex');
-    const derivedKey = (await scrypt(dto.password, salt, 64)) as Buffer;
-    const passwordHash = `${salt}:${derivedKey.toString('hex')}`;
+    const passwordHash = await this.hashValue(dto.password)
 
     return this.prisma.user.create({
       data: {
@@ -46,5 +74,145 @@ export class AuthService {
     });
   }
 
-  async deleteUser(){}
+  async login(dto: LoginDto) {
+    const user = await this.prisma.user.findUnique({
+      where: {
+        email: dto.email,
+      },
+    });
+
+    if (!user) {
+      throw new UnauthorizedException('Invalid data');
+    }
+    const isPasswordValid = await this.verifyValue(dto.password, user.passwordHash)
+
+    if (!isPasswordValid) {
+      throw new UnauthorizedException('Invalid data');
+    }
+
+    const payload = {
+      sub: user.id,
+      email: user.email,
+      role: user.role,
+    };
+
+    const refreshPayload = {
+      sub: user.id,
+    };
+
+    const accessToken = await this.jwt.signAsync(payload);
+    const refreshToken = await this.jwt.signAsync(refreshPayload, {
+      secret: this.config.getOrThrow<string>('JWT_REFRESH_SECRET'),
+      expiresIn: this.config.getOrThrow<string>('JWT_REFRESH_EXPIRES_IN') as StringValue,
+    });
+
+    const refreshHash = await this.hashValue(refreshToken)
+    const expiresAt = new Date(
+      Date.now() + Number(this.config.getOrThrow<number>('JWT_REFRESH_EXPIRES_IN'))
+    );
+
+    await this.prisma.refreshSession.create({
+      data: {
+        userId: user.id,
+        refreshTokenHash: refreshHash,
+        expiresAt,
+      },
+    });
+
+    return {
+      access_token: accessToken,
+      refresh_token: refreshToken,
+    };
+  }
+
+  async refresh(userId: number, refreshToken: string) {
+    const user = await this.prisma.user.findUnique({
+      where: {
+        id: userId,
+      },
+    });
+
+    if (!user) {
+      throw new UnauthorizedException('Invalid refresh token');
+    }
+
+    const session = await this.prisma.refreshSession.findFirst({
+      where: {
+        userId,
+      },
+      orderBy: {
+        createdAt: 'desc',
+      },
+    });
+
+    if (!session) {
+      throw new UnauthorizedException('Invalid refresh token');
+    }
+
+    if (session.expiresAt < new Date()) {
+      throw new UnauthorizedException('Refresh token expired');
+    }
+
+    const isValid = await this.verifyValue(refreshToken, session.refreshTokenHash)
+
+    if (!isValid) {
+      throw new UnauthorizedException('Invalid refresh token');
+    }
+
+    const payload = {
+      sub: user.id,
+      email: user.email,
+      role: user.role,
+    };
+    const accessToken = await this.jwt.signAsync(payload);
+
+    return {
+      access_token: accessToken,
+    };
+  }
+
+  async getMe(userId: number) {
+    const user = await this.prisma.user.findUnique({
+      where: {
+        id: userId,
+      },
+    });
+
+    return user;
+  }
+
+  async logout(userId: number, refreshToken: string) {
+    const session = await this.prisma.refreshSession.findFirst({
+      where: {
+        userId,
+      },
+      orderBy: {
+        createdAt: 'desc',
+      },
+    });
+
+    if (!session) {
+      throw new UnauthorizedException('Invalid refresh token');
+    }
+
+    const isValid = await this.verifyValue(refreshToken, session.refreshTokenHash)
+
+    if (!isValid) {
+      throw new UnauthorizedException('Invalid refresh token');
+    }
+
+    return await this.prisma.refreshSession.delete({
+      where: {
+        id: session.id,
+      },
+    });
+  }
+
+  async delete(userId: number) {
+    return this.prisma.user.delete({
+      where: {
+        id: userId,
+      },
+    });
+  }
 }
