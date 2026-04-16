@@ -136,7 +136,7 @@ export class AuthService {
       throw new UnauthorizedException('Invalid refresh token');
     }
 
-    const session = await this.prisma.refreshSession.findFirst({
+    const sessions = await this.prisma.refreshSession.findMany({
       where: {
         userId,
       },
@@ -145,18 +145,22 @@ export class AuthService {
       },
     });
 
-    if (!session) {
+    if (!sessions.length) {
       throw new UnauthorizedException('Invalid refresh token');
     }
-
-    if (session.expiresAt < new Date()) {
+    let matchedSession : {id :number, expiresAt : Date} | null = null
+    for(const session of sessions){
+      const isValid = await this.verifyValue(refreshToken, session.refreshTokenHash)
+      if (isValid) {
+        matchedSession = session
+        break
+      }
+    }
+    if(!matchedSession){
+      throw new UnauthorizedException('Invalid refresh token')
+    }
+    if (matchedSession.expiresAt < new Date()) {
       throw new UnauthorizedException('Refresh token expired');
-    }
-
-    const isValid = await this.verifyValue(refreshToken, session.refreshTokenHash)
-
-    if (!isValid) {
-      throw new UnauthorizedException('Invalid refresh token');
     }
 
     const payload = {
@@ -171,47 +175,81 @@ export class AuthService {
     };
   }
 
-  async getMe(userId: number) {
-    const user = await this.prisma.user.findUnique({
+   async getMe(userId: number) {
+    return this.prisma.user.findUnique({
       where: {
         id: userId,
       },
+      select: {
+        id: true,
+        email: true,
+        firstName: true,
+        lastName: true,
+        country: true,
+        role: true,
+        createdAt: true,
+        updatedAt: true,
+      },
     });
-
-    return user;
   }
 
   async logout(userId: number, refreshToken: string) {
-    const session = await this.prisma.refreshSession.findFirst({
-      where: {
-        userId,
-      },
-      orderBy: {
-        createdAt: 'desc',
-      },
-    });
+      const sessions = await this.prisma.refreshSession.findMany({
+        where: {
+          userId,
+        },
+        orderBy: {
+          createdAt: 'desc',
+        },
+      });
 
-    if (!session) {
-      throw new UnauthorizedException('Invalid refresh token');
-    }
+      if (!sessions.length) {
+        throw new UnauthorizedException('Invalid refresh token');
+      }
 
-    const isValid = await this.verifyValue(refreshToken, session.refreshTokenHash)
+      let matchedSession: { id: number } | null = null;
 
-    if (!isValid) {
-      throw new UnauthorizedException('Invalid refresh token');
-    }
+      for (const session of sessions) {
+        const isValid = await this.verifyValue(refreshToken, session.refreshTokenHash);
 
-    return await this.prisma.refreshSession.delete({
-      where: {
-        id: session.id,
-      },
-    });
+        if (isValid) {
+          matchedSession = session;
+          break;
+        }
+      }
+
+      if (!matchedSession) {
+        throw new UnauthorizedException('Invalid refresh token');
+      }
+
+      return this.prisma.refreshSession.delete({
+        where: {
+          id: matchedSession.id,
+        },
+        select: {
+          userId: true,
+          id: true,
+          createdAt: true,
+          updatedAt: true,
+           expiresAt :true
+        }
+      });
   }
 
   async delete(userId: number) {
     return this.prisma.user.delete({
       where: {
         id: userId,
+      },
+      select: {
+        id: true,
+        email: true,
+        firstName: true,
+        lastName: true,
+        country: true,
+        role: true,
+        createdAt: true,
+        updatedAt: true,
       },
     });
   }
