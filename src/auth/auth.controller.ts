@@ -19,7 +19,7 @@ export class AuthController {
   login(@Body() dto: LoginDto) {
     return this.authService.login(dto);
   }
-ExpressRequest
+
   @UseGuards(AuthGuard('jwt-refresh'))
   @Post('refresh')
   refresh(@Request() req) {
